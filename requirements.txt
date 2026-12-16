@@ -6,6 +6,7 @@ ipython==9.12.0
 ipython_pygments_lexers==1.1.1
 ipywidgets==8.1.8
 joblib==1.5.3
+lifelines==0.30.3
 matplotlib==3.10.8
 notebook==7.5.5
 notebook_shim==0.2.4

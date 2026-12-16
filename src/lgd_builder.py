@@ -3,6 +3,8 @@ import numpy as np
 import pandas as pd
 import warnings
 
+import statsmodels.formula.api as smf
+
 from lifelines import WeibullAFTFitter
 from sklearn.preprocessing import LabelEncoder
 from sklearn.linear_model import LogisticRegression
@@ -10,6 +12,13 @@ from sklearn.linear_model import LogisticRegression
 from src.plot_function import plot_time_resolved, plot_pred_res_type, plot_pred_cash_recieve, plot_pred_cash_amount
 
 warnings.filterwarnings("ignore")
+
+# Column names of processed/default_transaction and processed/default_recovery
+ACC_ID_COL = "first_contract_id" #Primary key
+DATE_COL = "as_of_month" #Monthly date column
+AMOUNT_COL = "amount_adj" #Recovery cashflow amount
+STATUS_COL = "account_status" #Account status at default
+KNOWN_TYPES = [202, 204, 205] #Collection types: known resolution type even when unsolved
 
 # Helper function
 # Training data for default account with FWL
@@ -81,27 +90,60 @@ def _build_cashflow_fwl_data(
         - The negative cashflow is referred to cost amount that target 'has_cf' == 1.
     """
 
-    completed_ids = df_accounts.loc[df_accounts["resolved"] == 1, "acc_id"]
-    account_feats = df_accounts[["acc_id", "eir", "ead"]].set_index("acc_id")
-    panel = df_cashflow[df_cashflow["acc_id"].isin(completed_ids)].copy()
-    panel["has_cf"] = (panel["amount"] != 0).astype(int) #Cashflow >, < 0 --> 1, Cashflow = 0 --> 0  
-    df_train = panel.join(account_feats, on = "acc_id")
+    completed_ids = df_accounts.loc[df_accounts["resolved"] == 1, ACC_ID_COL]
+    account_feats = df_accounts[[ACC_ID_COL, "eir", "ead"]].set_index(ACC_ID_COL)
+    panel = df_cashflow[df_cashflow[ACC_ID_COL].isin(completed_ids)].copy()
+    panel["has_cf"] = (panel[AMOUNT_COL] != 0).astype(int) #Cashflow >, < 0 --> 1, Cashflow = 0 --> 0  
+    df_train = panel.join(account_feats, on = ACC_ID_COL)
 
     if fwl_features is None:
         return df_train
     
     else:
-        mev_data = df_mev[fwl_features].reset_index(names = "as_of_date")
+        mev_data = df_mev[fwl_features].reset_index(names = DATE_COL)
         df_train = pd.merge(
             df_train,
-            mev_data[["as_of_date"] + fwl_features],
+            mev_data[[DATE_COL] + fwl_features],
             how = "left",
-            left_on = ["as_of_date"],
-            right_on = ["as_of_date"]
+            left_on = [DATE_COL],
+            right_on = [DATE_COL]
             )
 
         return df_train
        
+# Expected total time to resolution for unsolved cases
+def _expected_total_time(
+    aft: WeibullAFTFitter,
+    X: pd.DataFrame,
+    elapsed: pd.Series
+) -> np.ndarray:
+
+    """
+    Expected total time to resolution conditional on time already in default.
+
+    Description:
+        An unsolved account has already survived `elapsed` months without
+        resolution. The median remaining time is predicted given that survival
+        (lifelines conditional_after returns the remaining time), and added to
+        the elapsed time.
+
+    Args:
+        aft (WeibullAFTFitter)  : Time to resolved pre-trained model.
+        X (pd.DataFrame)        : Model features of unsolved accounts.
+        elapsed (pd.Series)     : Months already in default (time_to_resolution of unsolved).
+
+    Returns:
+        np.ndarray: Expected total months to resolution (integer, >= elapsed).
+
+    Notes:
+        - If the remaining time cannot be predicted (inf or NaN), the elapsed time is used.
+    """
+
+    remaining = np.asarray(aft.predict_median(X, conditional_after = elapsed), dtype = float).ravel()
+    remaining = np.where(np.isfinite(remaining), remaining, 0.0)
+
+    return (elapsed.to_numpy() + remaining).astype(int)
+
 # Actual LGD (Resolved cases)
 def compute_actual_lgd(
     df_accounts: pd.DataFrame,
@@ -131,7 +173,7 @@ def compute_actual_lgd(
         df_cashflow (pd.DataFrame)  : Input cashflow data.
         acc_id_col (str)            : Primary key.
         resolution_col (str)        : Account status for identify resolution types.
-        eir_col (str)               : EIR column for discount factor. (Percentage value in annual basis)
+        eir_col (str)               : EIR column for discount factor. (Decimal value in annual basis)
         amount_col (str)            : Cashflow amount column
         month_s_col (str)           : Month since default column for discount times
         ead_col (str)               : Exposure at default
@@ -242,7 +284,7 @@ def fit_survival_model(
        return aft
     else:
        unsolved = df_train.loc[df_train["resolved"] == 0, "time_to_resolution"]
-       pred = aft.predict_median(df_train[df_train["resolved"] == 0])
+       pred = _expected_total_time(aft, df_train[df_train["resolved"] == 0], unsolved)
        fig = plot_time_resolved(unsolved, pred, "Median time to resolved for unsolved case")
        return aft, fig
 
@@ -251,7 +293,8 @@ def fit_resolution_type_model(
     df_accounts: pd.DataFrame,
     df_mev: pd.DataFrame = None,
     fwl_features: list = None,
-    outplot: bool = True
+    outplot: bool = True,
+    aft: WeibullAFTFitter = None
 ) -> tuple[LogisticRegression, LabelEncoder, None]:
     
     """
@@ -270,6 +313,8 @@ def fit_resolution_type_model(
         fwl_features (list, optional)       : List of MEV(s) that incorrporating into the model.
                                             If None, FWL MEV(s) is not considered.
         outplot (bool)                      : Option for output plotting.
+        aft (WeibullAFTFitter, optional)    : Time to resolved model. If given, the plot predicts unsolved
+                                            cases with expected total time (elapsed + predicted remaining).
 
     Returns:
         callable    : Model callable object from LogisticRegression().
@@ -279,6 +324,8 @@ def fit_resolution_type_model(
     Notes:
         - If there are additional base features, the values of thoes cannot missing.
         - The class_weight = "balanced" is for equal probability to predict non-resolved cases.
+        - Trained on actual total time_to_resolution of resolved cases. For unsolved cases, the
+          feature is the expected total time (elapsed + AFT predicted remaining), so it has the same meaning.
         - If outplot = True --> output parameters will be 3.
         - If outplot = False --> output parameters will be 2.
     """
@@ -287,7 +334,9 @@ def fit_resolution_type_model(
     base_features = ["eir", "ead", "time_to_resolution"]
     
     df_completed = df_accounts[df_accounts["resolved"] == 1] #Resolved cases
-    df_incompleted = df_accounts[df_accounts["resolved"] == 0] #Unsolved cases
+    df_incompleted = df_accounts[
+        (df_accounts["resolved"] == 0) & ~df_accounts["resolution_type"].isin(KNOWN_TYPES)
+    ] #Unsolved cases with unknown type (100) --> the only cases predicted by this model
 
     # Get label encoder
     le_type = LabelEncoder()
@@ -295,7 +344,7 @@ def fit_resolution_type_model(
     
     if fwl_features is None:
         df_train = df_completed[base_features]
-        df_test = df_incompleted[base_features]
+        df_test = df_incompleted[base_features].copy()
     else:
         df_tmp_completed = _build_default_fwl_data(df_completed, df_mev, fwl_features)
         df_tmp_incompleted = _build_default_fwl_data(df_incompleted, df_mev, fwl_features)
@@ -313,6 +362,12 @@ def fit_resolution_type_model(
     if outplot is False:
         return clf, le_type
     else:
+        if aft is not None:
+            aft_X = df_incompleted if fwl_features is None else df_tmp_incompleted
+            df_test = df_test.copy()
+            df_test["time_to_resolution"] = _expected_total_time(
+                aft, aft_X, df_incompleted["time_to_resolution"]
+            )
         proba = clf.predict_proba(df_test)
         type = le_type.classes_
         fig = plot_pred_res_type(proba, type, "Predict resolution types for unsolved case")
@@ -455,7 +510,7 @@ def fit_cf_amount_models(
     # Training data
     data = data[data["has_cf"] == 1] #Only cashflow recieve
     data = data[data["month_since_default"] > 0] #Using log transform --> 0 cannot use
-    data["log_amount_rate"] = np.log(data["amount"] / data["ead"] + 1e-6) #Fit model on log scale
+    data["log_amount_rate"] = np.log(data[AMOUNT_COL] / data["ead"] + 1e-6) #Fit model on log scale
     data["log_month_since_default"] = np.log(data["month_since_default"]) #Fit model on log scale
 
     models = {}
@@ -522,11 +577,12 @@ def build_unsolved_default_fwl_data(
 
     Returns:
         pd.DataFrame: Data cashflow table of unsolved cases. The table contains expect time to resolved,
-                    expect resolution type, probability of cashflow recieve, predicted cashflow amount rate
-                    per resolution type.
+                    probability of cashflow recieve and predicted cashflow amount rate per resolution type.
 
     Notes:
-        - N/A.
+        - Expected time to resolution is conditional on the time already in default.
+        - Probability of cashflow recieve is predicted for each resolution type
+          ({type}_p_cf) and paired with the cashflow rate of the same type.
     """
     
     # Features of pre-trained model for prediction
@@ -541,13 +597,17 @@ def build_unsolved_default_fwl_data(
     
     if fwl_features is None:
         # Predict time to resolution
-        df_unsolved["exp_time_to_resolution"] = aft.predict_median(df_unsolved[aft_idx]).astype(int)
+        df_unsolved["exp_time_to_resolution"] = _expected_total_time(
+            aft, df_unsolved[aft_idx], df_unsolved["time_to_resolution"]
+        ) #Conditional on time already in default
 
         # Predict type of resolution (prob)
         type_proba_df = pd.DataFrame(
-            clf_type.predict_proba(df_unsolved[clf_idx]),
+            clf_type.predict_proba(
+                df_unsolved[clf_idx].assign(time_to_resolution = df_unsolved["exp_time_to_resolution"])
+            ), #Expected total time, same meaning as training
             columns = le_type.classes_,
-            index = df_unsolved["acc_id"]
+            index = df_unsolved[ACC_ID_COL]
         ).reset_index()
 
     else:
@@ -555,15 +615,30 @@ def build_unsolved_default_fwl_data(
         df_unsolved = _build_default_fwl_data(df_unsolved, df_mev, fwl_features)
         
         # Predict time to resolution
-        df_unsolved["exp_time_to_resolution"] = aft.predict_median(df_unsolved[aft_idx + fwl_features]).astype(int)
+        df_unsolved["exp_time_to_resolution"] = _expected_total_time(
+            aft, df_unsolved[aft_idx + fwl_features], df_unsolved["time_to_resolution"]
+        ) #Conditional on time already in default
         
         # Predict type of resolution (prob)
         type_proba_df = pd.DataFrame(
-            clf_type.predict_proba(df_unsolved[clf_idx + fwl_features]),
+            clf_type.predict_proba(
+                df_unsolved[clf_idx + fwl_features].assign(time_to_resolution = df_unsolved["exp_time_to_resolution"])
+            ), #Expected total time, same meaning as training
             columns = le_type.classes_,
-            index = df_unsolved["acc_id"]
+            index = df_unsolved[ACC_ID_COL]
         ).reset_index()
         
+    # Unsolved collection cases (202, 204, 205) already know their type --> probability 1
+    # The resolution type model is used only for unsolved cases with status 100
+    known_type = df_unsolved.set_index(ACC_ID_COL)["resolution_type"]
+    known_type = known_type[known_type.isin(KNOWN_TYPES)]
+    type_proba_df = type_proba_df.set_index(ACC_ID_COL)
+    type_cols = type_proba_df.columns
+    type_proba_df.loc[known_type.index, type_cols] = (
+        known_type.to_numpy()[:, None] == type_cols.to_numpy()[None, :]
+    ).astype(float)
+    type_proba_df = type_proba_df.reset_index()
+
     # Create unsolved cases cashflow based on expected time to resolve (Monthly level)
     n_rep = df_unsolved["exp_time_to_resolution"] + 1 #For repeat rows
        
@@ -574,18 +649,21 @@ def build_unsolved_default_fwl_data(
         df_cf_haz["month_since_default"] = df_cf_haz.groupby(level = 0).cumcount() #Start at 0
 
         # Create datetime range equal to "month_since_default"
-        df_cf_haz["as_of_date"] = (
+        df_cf_haz[DATE_COL] = (
             pd.to_datetime(df_cf_haz["default_date"])
             + df_cf_haz["month_since_default"].apply(lambda x: pd.DateOffset(months = x))
             + pd.offsets.MonthEnd(0)
         )
-        df_cf_haz["as_of_date"] = pd.to_datetime(df_cf_haz["as_of_date"])
+        df_cf_haz[DATE_COL] = pd.to_datetime(df_cf_haz[DATE_COL])
 
         df_cf_haz = df_cf_haz.reset_index(drop = True)
-        df_cf_haz[rtype_cols] = False #Pre-trained only resolved cases --> unsolved cases will be False
-        
-        # Predict probability of cashflow recieve
-        df_cf_haz["p_cf"] = cf_hazard_model.predict_proba(df_cf_haz[cf_haz_idx + rtype_cols])[:, 1]
+        # Predict probability of cashflow recieve for each resolution type
+        for tpy in le_type.classes_:
+            df_cf_haz[rtype_cols] = False
+            if f"rtype_{tpy}" in rtype_cols:
+                df_cf_haz[f"rtype_{tpy}"] = True
+            df_cf_haz[f"{tpy}_p_cf"] = cf_hazard_model.predict_proba(df_cf_haz[cf_haz_idx + rtype_cols])[:, 1]
+        df_cf_haz = df_cf_haz.drop(columns = rtype_cols)
         
         # Create log of month since default
         df_cf_haz["log_month_since_default"] = np.where(
@@ -611,26 +689,29 @@ def build_unsolved_default_fwl_data(
         df_cf_haz["month_since_default"] = df_cf_haz.groupby(level = 0).cumcount() #Start at 0 
 
         # Create datetime range equal to "month_since_default" for MEV(s) mapping
-        df_cf_haz["as_of_date"] = (
+        df_cf_haz[DATE_COL] = (
             pd.to_datetime(df_cf_haz["default_date"])
             + df_cf_haz["month_since_default"].apply(lambda x: pd.DateOffset(months = x))
             + pd.offsets.MonthEnd(0)
         )
-        df_cf_haz["as_of_date"] = pd.to_datetime(df_cf_haz["as_of_date"])
+        df_cf_haz[DATE_COL] = pd.to_datetime(df_cf_haz[DATE_COL])
            
         # Mapping with MEV(s)
-        mev_data = df_mev[fwl_features].reset_index(names = "as_of_date")
+        mev_data = df_mev[fwl_features].reset_index(names = DATE_COL)
         df_cf_haz = pd.merge(
             df_cf_haz,
-            mev_data[["as_of_date"] + fwl_features],
+            mev_data[[DATE_COL] + fwl_features],
             how = "left",
-            left_on = ["as_of_date"],
-            right_on = ["as_of_date"]
+            left_on = [DATE_COL],
+            right_on = [DATE_COL]
             ).reset_index(drop = True)
-        df_cf_haz[rtype_cols] = False #Pre-trained only resolved cases --> unsolved cases will be False
-        
-        # Predict probability of cashflow recieve
-        df_cf_haz["p_cf"] = cf_hazard_model.predict_proba(df_cf_haz[cf_haz_idx + fwl_features + rtype_cols])[:, 1]
+        # Predict probability of cashflow recieve for each resolution type
+        for tpy in le_type.classes_:
+            df_cf_haz[rtype_cols] = False
+            if f"rtype_{tpy}" in rtype_cols:
+                df_cf_haz[f"rtype_{tpy}"] = True
+            df_cf_haz[f"{tpy}_p_cf"] = cf_hazard_model.predict_proba(df_cf_haz[cf_haz_idx + fwl_features + rtype_cols])[:, 1]
+        df_cf_haz = df_cf_haz.drop(columns = rtype_cols)
         
         # Create log of month since default
         df_cf_haz["log_month_since_default"] = np.where(
@@ -656,8 +737,7 @@ def compute_est_lgd(
     df_cashflow: pd.DataFrame,
     df_cf_incomplete: pd.DataFrame,
     type_proba_df: pd.DataFrame,
-    outfile: bool = False,
-    file_name = str
+    file_name: str = "unbias_lgd"
 ) -> pd.DataFrame:
     
     """
@@ -680,51 +760,48 @@ def compute_est_lgd(
         df_cashflow (pd.DataFrame)          : Input actual cashflow data.
         df_cf_incomplete (pd.DataFrame)     : Input estimated cashflow data.
         type_proba_df (pd.DataFrame)        : Input probability of resolution types.
-        outfile (bool)                      : Option for export file.
-        file_name (str)                     : Export file name.
+        file_name (str)                     : Model name for the summary title ("unbias_lgd" or other for FWL).
 
     Returns:
         pd.DataFrame: Data with final LGD combined both of actual LGD from resolved and estimated LGD from unsolved.
 
     Notes:
-        - The actual cashflow recieve amount is leveraged as much as possible from actual data.
+        - Observed months (default to censor date) use actual cashflow, including months with zero
+          recovery. The model estimate is used only for months after the censor date.
         - The estimated resolution type is using the highest probability from resolution types model.
+        - Unsolved accounts with net negative recovery (net_negative = 1) get LGD = 100%.
+        - Saving the result is done by the caller with save_data().
     """
     
     # Cashflow calculation
     df = df_cf_incomplete.copy()
-    incomplete_ids = df["acc_id"].unique().tolist()
+    incomplete_ids = df[ACC_ID_COL].unique().tolist()
     resolved_type = type_proba_df.columns[1:]
 
     # PV of actual recovery
     # Actual recovery where Month since default at 0 is already flagged as 0 cashflow
-    actual_cashflow = df_cashflow[df_cashflow["acc_id"].isin(incomplete_ids)]
-    eir = df_accounts.set_index("acc_id")["eir"].to_dict()
-    actual_cashflow["eir"] = actual_cashflow["acc_id"].map(eir)
-    actual_cashflow["pv"] = actual_cashflow["amount"] / (1 + actual_cashflow["eir"] / 12) ** actual_cashflow["month_since_default"]
+    actual_cashflow = df_cashflow[df_cashflow[ACC_ID_COL].isin(incomplete_ids)]
+    eir = df_accounts.set_index(ACC_ID_COL)["eir"].to_dict()
+    actual_cashflow["eir"] = actual_cashflow[ACC_ID_COL].map(eir)
+    actual_cashflow["pv"] = actual_cashflow[AMOUNT_COL] / (1 + actual_cashflow["eir"] / 12) ** actual_cashflow["month_since_default"]
 
     # PV of estimate recovery
     # Month since default at 0 --> do not calculate recovery since it is default date
-    df["p_cf"] = np.where(
-        df["month_since_default"] == 0,
-        0,
-        df["p_cf"]
-    )
-    
     for tpy in resolved_type:
-        df[f"pv_{tpy}"] = (df["p_cf"] * df["ead"] * df[f"{tpy}_cf_rate"]) / (1 + df["eir"] / 12) ** df["month_since_default"]
+        p_cf = np.where(df["month_since_default"] == 0, 0, df[f"{tpy}_p_cf"])
+        df[f"pv_{tpy}"] = (p_cf * df["ead"] * df[f"{tpy}_cf_rate"]) / (1 + df["eir"] / 12) ** df["month_since_default"]
 
     # Using actual recovery with model to avoid underestimate LGD
     df = pd.merge(
         df,
-        actual_cashflow[["acc_id", "month_since_default", "pv"]],
+        actual_cashflow[[ACC_ID_COL, "month_since_default", "pv"]],
         how = "left",
-        left_on = ["acc_id", "month_since_default"],
-        right_on = ["acc_id", "month_since_default"]
+        left_on = [ACC_ID_COL, "month_since_default"],
+        right_on = [ACC_ID_COL, "month_since_default"]
     )
     
-    # If there are actual recovery --> using actual recovery. If not --> using estimate recovery
-    mask = df["pv"].notna() & (df["pv"] != 0)
+    # Observed month (in actual panel, even zero) --> actual recovery. After censor date --> estimate recovery
+    mask = df["pv"].notna()
     for tpy in resolved_type:
         df[f"pv_{tpy}"] = np.where(
             mask,
@@ -735,7 +812,7 @@ def compute_est_lgd(
     # Total estimate PV of recovery
     pv_cols = [f"pv_{tpy}" for tpy in resolved_type]
     pv_cashflow = (
-        df.groupby(["acc_id", "ead"], as_index = False)[pv_cols]
+        df.groupby([ACC_ID_COL, "ead"], as_index = False)[pv_cols]
         .sum()
     )
 
@@ -746,41 +823,34 @@ def compute_est_lgd(
             0.0, 1.0
         )
     
-    # Probability resolution type weighted
+    # Probability resolution type weighted (aligned by account id, not by row order)
     lgd_cols  = [f"lgd_{c}" for c in resolved_type]
-    pv_cashflow[[f"{c}_w" for c in lgd_cols]] = (
-        pv_cashflow[lgd_cols].values * type_proba_df[resolved_type].values
-    )
-    pv_cashflow["lgd_expected"] = pv_cashflow[
-        ["lgd_0_w", "lgd_202_w", "lgd_204_w", "lgd_205_w"]
-    ].sum(axis = 1)
+    proba = type_proba_df.set_index(ACC_ID_COL).loc[pv_cashflow[ACC_ID_COL], resolved_type].to_numpy()
+    pv_cashflow[[f"{c}_w" for c in lgd_cols]] = pv_cashflow[lgd_cols].to_numpy() * proba
+    pv_cashflow["lgd_expected"] = pv_cashflow[[f"{c}_w" for c in lgd_cols]].sum(axis = 1)
+
+    # Net negative recovery --> LGD = 100%
+    net_neg = pv_cashflow[ACC_ID_COL].map(df_accounts.set_index(ACC_ID_COL)["net_negative"]).eq(1)
+    pv_cashflow.loc[net_neg, "lgd_expected"] = 1.0
 
     # Find resolution type for unsolved cases
     unsolved_type = type_proba_df.copy()
     unsolved_type["est_res_type"] = (
         unsolved_type[resolved_type].idxmax(axis = 1)
     )
-    unsolved_type = unsolved_type.set_index("acc_id")["est_res_type"]
-    pv_cashflow["est_res_type"] = pv_cashflow["acc_id"].map(unsolved_type)
+    unsolved_type = unsolved_type.set_index(ACC_ID_COL)["est_res_type"]
+    pv_cashflow["est_res_type"] = pv_cashflow[ACC_ID_COL].map(unsolved_type)
 
     # LGD Final data
     lgd_final_df = df_accounts.copy()
 
     lgd_final_df = (
-        lgd_final_df.merge(pv_cashflow[["acc_id", "est_res_type", "lgd_expected"]], on = "acc_id", how = "left")
+        lgd_final_df.merge(pv_cashflow[[ACC_ID_COL, "est_res_type", "lgd_expected"]], on = ACC_ID_COL, how = "left")
         .assign(
             resolution_type_final = lambda x: x["est_res_type"].combine_first(x["resolution_type"]),
             lgd_final = lambda x: x["lgd_expected"].combine_first(x["lgd_actual"]),
         )
     )
-
-    # Export final LGD
-    if outfile is True:
-        lgd_final_df.to_parquet(
-            f"../data/processed/{file_name}.parquet",
-            engine = 'pyarrow'
-        )
-        print(f"[INFO]: Export - '..data/processed/{file_name}.parquet'")
 
     # Summary
     # Resolved
@@ -817,7 +887,7 @@ def compute_est_lgd(
         weights = lgd_final_df["ead"]
     )
     unbias_res_lgd = lgd_final_df.groupby(
-    ["acc_status", "resolution_type_final"], as_index = False
+    [STATUS_COL, "resolution_type_final"], as_index = False
     ).apply(
         lambda x: np.average(
             x["lgd_final"], weights = x["ead"]
@@ -849,6 +919,6 @@ def compute_est_lgd(
     print("=" * lines)
     print(f"{'Unbias portfolio LGD':<{30}}: {unbias_port_lgd * 100:.2f}%")
     for _, row in unbias_res_lgd.iterrows():
-        print(f"    Default status {int(row['acc_status']):<{10}} Resolution type {int(row['resolution_type_final']):<{10}} : {row['lgd'] * 100:.2f}%")
+        print(f"    Default status {int(row[STATUS_COL]):<{10}} Resolution type {int(row['resolution_type_final']):<{10}} : {row['lgd'] * 100:.2f}%")
 
     return lgd_final_df
