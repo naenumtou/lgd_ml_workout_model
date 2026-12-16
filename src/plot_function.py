@@ -2,6 +2,7 @@
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
+import matplotlib.ticker as mtick
 import seaborn as sns
 
 # Plot resolution type
@@ -148,19 +149,22 @@ def plot_pred_res_type(
         Figure: Showing figure from matplotlib.
 
     Notes:
-        - N/A.
+        - Bins are fixed from 0% to 100% for every type.
     """
 
+    # Same bins for every type: with own bins and density, a type with almost
+    # constant probability (e.g. 205 near 0%) gets a huge density and hides the others
+    bins = np.linspace(0, 1, 51)
     fig, ax = plt.subplots(figsize = (10, 6))
     for i, typ in enumerate(type):
         ax.hist(
-            predict[:, i], bins = 50, alpha = 0.5,
-            label = f"Resolved type {typ}", density = True
+            predict[:, i], bins = bins, alpha = 0.5,
+            label = f"Resolved type {typ} (mean {predict[:, i].mean() * 100:.1f}%)"
         )
-    ax.set_xticklabels([f"{x * 100:.2f}%" for x in ax.get_xticks()])
-    ax.set_yticklabels([f"{int(y):.0f}" for y in ax.get_yticks()])
+    ax.xaxis.set_major_formatter(mtick.PercentFormatter(1.0))
+    ax.set_xlim(0, 1)
     ax.set_xlabel("Predicted probability")
-    ax.set_ylabel("Density")
+    ax.set_ylabel("Number of accounts")
     ax.set_title(title)
     ax.legend(frameon = True, facecolor = 'white', loc = "upper right")
     plt.tight_layout()
