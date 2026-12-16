@@ -45,7 +45,8 @@ def plot_res_type(
 
 # Plot recovery by resolution type
 def plot_recov_type(
-    data: pd.DataFrame
+    data: pd.DataFrame,
+    amount_col: str = "amount_adj"
 ) -> None:
     
     """
@@ -56,6 +57,7 @@ def plot_recov_type(
 
     Args:
         data (pd.DataFrame): DataFrame of default cashflow. 1 row per 1 month per 1 default account.
+        amount_col (str): Cashflow amount column (Default: "amount_adj").
 
     Returns:
         Figure: Showing figure from matplotlib.
@@ -68,7 +70,7 @@ def plot_recov_type(
         data.groupby(
             ["month_since_default", "resolution_type"],
             as_index = False
-        ).agg(amount = ("amount", "mean"))
+        ).agg(amount = (amount_col, "mean"))
     )
 
     plt.figure(figsize = (10, 6))
