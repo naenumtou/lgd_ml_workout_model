@@ -301,7 +301,8 @@ def fit_resolution_type_model(
     Fitting the multinomial logistic model resolution type.
 
     Description:
-        Using only resolved cases for fitting the multinomial logistic model.
+        Using only resolved cases with account status 100 at default for fitting the
+        multinomial logistic model, the same group as the unsolved cases it predicts.
         The event target is used resolution type (0, 202, 204, 205). The base
         features are only time to resolution, EIR and EAD while the FWL Features
         are using MEV(s) but it is an optional.
@@ -323,7 +324,8 @@ def fit_resolution_type_model(
 
     Notes:
         - If there are additional base features, the values of thoes cannot missing.
-        - The class_weight = "balanced" is for equal probability to predict non-resolved cases.
+        - No class weighting: predicted probabilities follow the observed type frequencies, because they
+          are used directly as weights of the LGD by type (class_weight = "balanced" over-weighted rare types).
         - Trained on actual total time_to_resolution of resolved cases. For unsolved cases, the
           feature is the expected total time (elapsed + AFT predicted remaining), so it has the same meaning.
         - If outplot = True --> output parameters will be 3.
@@ -333,7 +335,9 @@ def fit_resolution_type_model(
     # Base features
     base_features = ["eir", "ead", "time_to_resolution"]
     
-    df_completed = df_accounts[df_accounts["resolved"] == 1] #Resolved cases
+    # Resolved cases with status 100 at default: the model only predicts unsolved status 100 cases
+    # (202, 204, 205 keep their type), and their type mix differs from accounts defaulted at termination
+    df_completed = df_accounts[(df_accounts["resolved"] == 1) & (df_accounts[STATUS_COL] == 100)]
     df_incompleted = df_accounts[
         (df_accounts["resolved"] == 0) & ~df_accounts["resolution_type"].isin(KNOWN_TYPES)
     ] #Unsolved cases with unknown type (100) --> the only cases predicted by this model
@@ -354,7 +358,6 @@ def fit_resolution_type_model(
     # Classification model
     clf = LogisticRegression(
         solver = "lbfgs",
-        class_weight = "balanced",
         max_iter = 1000
     )
     clf.fit(df_train, y)
@@ -917,7 +920,7 @@ def compute_est_lgd(
         print(f"    Resolution type {int(row['est_res_type']):<{10}}: {row['lgd'] * 100:.2f}%")
 
     print("=" * lines)
-    print(f"{'Unbias portfolio LGD':<{30}}: {unbias_port_lgd * 100:.2f}%")
+    print(f"{('Unbias' if file_name == 'unbias_lgd' else 'FWL') + ' portfolio LGD':<{30}}: {unbias_port_lgd * 100:.2f}%")
     for _, row in unbias_res_lgd.iterrows():
         print(f"    Default status {int(row[STATUS_COL]):<{10}} Resolution type {int(row['resolution_type_final']):<{10}} : {row['lgd'] * 100:.2f}%")
 
