@@ -14,7 +14,7 @@
 This repository implements a **Workout-based Loss Given Default (LGD)** model aligned with IFRS 9 Expected Credit Loss (ECL) requirements. The framework estimates **unbias LGD, forward-looking LGD and Residual LGD** by modeling recovery behavior, cashflow timing, resolution pathways, and macroeconomic relationships throughout the post-default lifecycle. It is designed for Stage 1, Stage 2, and Stage 3 impairment calculations and supports transparent, auditable, and production ready credit risk modeling suitable for regulatory and financial reporting purposes.
 
 <p align="center">
-<img width="1983" height="793" alt="การพัฒนาแบบจำลอง IFRS 9 LGD Model แบบ Workout period ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/58112a29-7b07-4a0e-bcb7-3232f193611e" />
+<img width="1600" height="639" alt="IFRS 9 LGD modeling suite: unbias, forward-looking and residual LGD" src="images/overview.jpg" />
 </p>
 
 ## Overview
@@ -78,8 +78,8 @@ Row-level data is stored in the Cloudflare R2 bucket `ds-data`, not in this repo
 
 | R2 dataset | Notebook | Description |
 |:---:|:---:|:---:|
-| `raw/loan_transaction` | input | Monthly snapshot per contract |
-| `raw/recovery_transaction` | input | Monthly recovery cashflow per contract |
+| `processed/loan_transaction` | input | Monthly snapshot per contract |
+| `processed/recovery_transaction` | input | Monthly recovery cashflow per contract |
 | `processed/default_transaction` | 01 | Default population, 1 row per account |
 | `processed/default_recovery` | 01 | Monthly recovery panel of default accounts |
 | `processed/default_unbias_lgd` | 02 | Unbias LGD per account |
@@ -90,7 +90,7 @@ Row-level data is stored in the Cloudflare R2 bucket `ds-data`, not in this repo
 ## Project Details
 ### 0. Data Preparation
 <p align="center">
-<img width="1536" height="1024" alt="การพัฒนาแบบจำลอง IFRS 9 LGD Model แบบ Workout period ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/245d23e5-ee68-4562-ade0-a82071921940" />
+<img width="1248" height="832" alt="Data pipeline for default population and monthly recovery panel" src="images/data_overview.jpg" />
 </p>
 
 This framework transforms raw account-level default and recovery data into a structured analytical dataset for IFRS 9 LGD modeling. The process is divided into two major components; **1) Default Population** and **2) Monthly Recovery Panel**. Together, these steps create a clean, standardized, and model-ready dataset that supports survival analysis, recovery estimation, cashflow modeling, and residual LGD computation.
@@ -137,7 +137,7 @@ The Monthly Recovery Panel converts account-level default observations into a mo
 
 ### 1. Unbias LGD
 <p align="center">
-<img width="1536" height="1024" alt="การพัฒนาแบบจำลอง IFRS 9 LGD Model แบบ Workout period ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/4146f938-d142-4249-83c2-9dce093159e2" />
+<img width="1280" height="800" alt="Unbias LGD modeling framework" src="images/unbias_overview.jpg" />
 </p>
 
 #### 1.1 Resolved Cases
@@ -223,7 +223,7 @@ Unbias portfolio LGD          : 60.47%
 
 ### 2. Forward-looking LGD
 <p align="center">
-<img width="1536" height="1024" alt="การพัฒนาแบบจำลอง IFRS 9 LGD Model แบบ Workout period ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/9875a6af-5090-4766-beb2-e067c3ed9d23" />
+<img width="1248" height="832" alt="MEV selection framework for forward-looking LGD" src="images/fwl_overview.jpg" />
 </p>
 
 The forward-looking model adds macroeconomic variables (MEV) to the base models. The MEV(s) are selected in four steps: a relationship test for each sub-model, a composite score ranking, a multicollinearity screen and an out-of-time validation.
@@ -329,7 +329,7 @@ FWL portfolio LGD             : 60.70%
 
 ### 3. Residual LGD
 <p align="center">
-<img width="1536" height="1024" alt="การพัฒนาแบบจำลอง IFRS 9 LGD Model แบบ Workout period ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/a7a46938-cdca-4a97-b66c-6c1225ac9d81" />
+<img width="1248" height="832" alt="Residual LGD framework for Stage 3" src="images/lifetime_overview.jpg" />
 </p>
 For customers classified under Stage 3, partial recovery after default is expected. Consequently, the current outstanding balance differs from the balance at the time of default. In the LGD framework for Stage 1 and Stage 2 exposures, LGD is measured as the proportion of loss relative to the exposure at default (EAD). In contrast, for Stage 3 exposures, LGD is defined as the proportion of loss relative to the current outstanding balance.
 
