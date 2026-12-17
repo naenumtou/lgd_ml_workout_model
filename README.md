@@ -113,6 +113,8 @@ The Default Population Engine constructs the master default account dataset used
 - The resolution date is the month end of the closing date (status 0) or of the latest of the termination and closing dates (202, 204, 205), extended to the last non-zero recovery month.
 - Collection cases (202, 204, 205) whose last non-zero recovery is in the last month of data are still collecting: they are unsolved (censored at the last month) and keep their resolution type.
 - Accounts that leave the data while still active (100) with no closing or terminal row are censored at their last observed month (`censor_date`).
+- Accounts already in default at their first observed month are excluded, because the actual default date cannot be confirmed.
+- Time to resolution is capped at a minimum of one month for modeling stability.
 - Each account can only contribute one default observation to the modeling population.
 
 <p align="center">
