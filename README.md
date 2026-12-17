@@ -103,7 +103,7 @@ The Default Population Engine constructs the master default account dataset used
 **Key Processes**
 
 <p align="center">
-<img width="1210" height="537" alt="การพัฒนาแบบจำลอง IFRS 9 LGD Model แบบ Workout period ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/370f979e-2506-4199-914a-1e30cfad51ad" />
+<img width="1210" height="740" alt="Default timeline examples: resolved and unsolved cases" src="images/data_timeline_examples.png" />
 </p>
 
 **Business Logic**
