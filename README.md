@@ -37,45 +37,55 @@ The resulting LGD term structures can be directly used in Stage 1, Stage 2, and 
 
 ## Project Structure
 ```
-lgd_advance_workout_model/
-├── models/                                  #Trainned model and parameters (pkl.)
+lgd_ml_workout_model/
+├── model/                                   #Trained models (pkl.)
 │   ├── unbias_aft_model.pkl
 │   ├── unbias_res_type_model.pkl
 │   ├── unbias_res_type_encoder.pkl
 │   ├── unbias_cf_hazard_model.pkl
 │   ├── unbias_cf_amount_model.pkl
-│   ├── unbias_cumulative_odr.pkl
 │   ├── fwl_aft_model.pkl
 │   ├── fwl_res_type_model.pkl
 │   ├── fwl_res_type_encoder.pkl
 │   ├── fwl_cf_hazard_model.pkl
-│   └── fwl_cf_amount_model.pkl              #Not tracked by git
+│   └── fwl_cf_amount_model.pkl
 ├── notebooks/
 │   ├── 01_data_preparation.ipynb
 │   ├── 02_unbias_lgd.ipynb
 │   ├── 03_fwl_lgd.ipynb
 │   └── 04_residual_lgd.ipynb
 ├── src/
+│   ├── data_io.py                           #Read and write data in Cloudflare R2
 │   ├── data_prep.py
 │   ├── lgd_builder.py
 │   ├── fwl_model.py
 │   ├── residual_curve.py
 │   └── plot_function.py
-├── data/          
-│   ├── processed/
-|   |   ├── default_account.parquet          #Not tracked by git
-|   |   ├── default_cashflow.parquet         #Not tracked by git
-|   |   ├── unbias_lgd.parquet               #Not tracked by git
-|   |   ├── fwl_lgd.parquet                  #Not tracked by git
-|   |   └── residual_lgd.parquet             #Not tracked by git
-│   └── raw/
-|   |   ├── main_transaction_data.parquet    #Not tracked by git
-|   |   ├── cashflow_data.parquet            #Not tracked by git
-|   |   ├── mev_transformed.parquet          #Not tracked by git
-|   └── └── mev_sign_transformed.parquet     #Not tracked by git
+├── data/
+│   └── processed/                           #Small files only
+│       ├── mev_transformed.parquet
+│       ├── mev_sign_transformed.parquet
+│       └── residual_lgd.parquet             #Residual LGD by default status, resolution type and month
+├── images/                                  #Figures of this README
 ├── requirements.txt
 └── README.md
 ```
+
+### Data Storage
+Row-level data is stored in the Cloudflare R2 bucket `ds-data`, not in this repository. The notebooks read and write it with `get_connection()`, `load_data()` and `save_data()` from `src/data_io.py`.
+
+<div align="center">
+
+| R2 dataset | Notebook | Description |
+|:---:|:---:|:---:|
+| `raw/loan_transaction` | input | Monthly snapshot per contract |
+| `raw/recovery_transaction` | input | Monthly recovery cashflow per contract |
+| `processed/default_transaction` | 01 | Default population, 1 row per account |
+| `processed/default_recovery` | 01 | Monthly recovery panel of default accounts |
+| `processed/default_unbias_lgd` | 02 | Unbias LGD per account |
+| `processed/default_fwl_lgd` | 03 | Forward-looking LGD per account |
+
+</div>
 
 ## Project Details
 ### 0. Data Preparation
@@ -97,13 +107,16 @@ The Default Population Engine constructs the master default account dataset used
 </p>
 
 **Business Logic**
-- Accounts under ongoing collection statuses use the latest observable modeling period as the effective resolution date.
-- Resolved accounts use the actual resolution date.
-- Time to resolution is capped at a minimum of one month for modeling stability.
+- All calculations are by `first_contract_id`, so a rewritten contract and its successor are one account.
+- `ead` is the outstanding at the default month. On terminal rows (202, 204, 205) the outstanding is 0, so the terminated amount is used.
+- `eir` is converted from percent to decimal. Missing or zero EIR is replaced by the average EIR of the default population.
+- The resolution date is the month end of the closing date (status 0) or of the latest of the termination and closing dates (202, 204, 205), extended to the last non-zero recovery month.
+- Collection cases (202, 204, 205) whose last non-zero recovery is in the last month of data are still collecting: they are unsolved (censored at the last month) and keep their resolution type.
+- Accounts that leave the data while still active (100) with no closing or terminal row are censored at their last observed month (`censor_date`).
 - Each account can only contribute one default observation to the modeling population.
 
 <p align="center">
-<img width="481" height="504" alt="การพัฒนาแบบจำลอง IFRS 9 LGD Model แบบ Workout period ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/a029b259-f9c3-445a-9b9f-dff237f207b4" />
+<img width="481" height="504" alt="Default accounts by resolution type" src="images/data_resolution_type.png" />
 </p>
 
 #### 0.2 Monthly Recovery Panel
@@ -112,12 +125,12 @@ The Monthly Recovery Panel converts account-level default observations into a mo
 **Business Logic**
 - Month 0 represents the default month and cannot contain recovery cashflows.
 - Missing monthly recoveries are treated as zero recovery observations.
-- Ongoing accounts remain observable until the latest modeling period.
+- Unsolved accounts remain observable until their censor date.
 - Resolved accounts terminate at the actual resolution month.
-- The panel preserves the sequential behavior of post-default recovery dynamics.
+- Negative recoveries of an account (costs) are deducted equally from its positive months. If the account's total recovery is negative, all its cashflows are set to 0, so LGD = 100%, and `net_negative` = 1.
 
 <p align="center">
-<img width="989" height="590" alt="การพัฒนาแบบจำลอง IFRS 9 LGD Model แบบ Workout period ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/484f5e06-004b-4f64-8e2b-0d3b96553da8" />
+<img width="989" height="590" alt="Recovery by resolution type" src="images/data_recovery_by_type.png" />
 </p>
 
 ### 1. Unbias LGD
@@ -131,37 +144,37 @@ The Monthly Recovery Panel converts account-level default observations into a mo
 ```
 [INFO]: Actual LGD for resolved cases
 === Result ===
-Resolution type   0 - LGD: 0.45%
-Resolution type 202 - LGD: 55.68%
-Resolution type 204 - LGD: 62.41%
-Resolution type 205 - LGD: 90.48%
+Resolution type   0 - LGD: 2.24%
+Resolution type 202 - LGD: 59.22%
+Resolution type 204 - LGD: 67.21%
+Resolution type 205 - LGD: 90.82%
 ```
 
 #### 1.2 Unsolved Cases
 **Estimated LGD Calculation for unsolved accounts:** The unsolved workout LGD Framework decomposes the post default recovery process into multiple behavioral sub-models. Each model estimates a different dimension of the recovery lifecycle, allowing the framework to capture both the timing and severity of recoveries under IFRS 9 Requirements.
 
-**Time-to-Resolution Model:** A survival analysis using Weibull Accelerated Failure Time (AFT), this model estimates how long a defaulted account is expected to remain unresolved before reaching a final recovery outcome. The framework applies a Weibull AFT Model using both resolved and unresolved default accounts. Unsolved accounts are treated as right-censored observations, allowing the model to estimate expected remaining recovery duration even when the recovery process is still ongoing.
+**Time-to-Resolution Model:** A survival analysis using Weibull Accelerated Failure Time (AFT), this model estimates how long a defaulted account is expected to remain unresolved before reaching a final recovery outcome. The framework applies a Weibull AFT Model using both resolved and unresolved default accounts. Unsolved accounts are treated as right-censored observations, allowing the model to estimate expected remaining recovery duration even when the recovery process is still ongoing. For an unsolved account, the median remaining time is predicted conditional on the months it has already been in default, and added to those months.
 
 <p align="center">
-<img width="989" height="590" alt="การพัฒนาแบบจำลอง IFRS 9 LGD Model แบบ Workout period ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/4b5836e7-7641-46e8-b8d8-bb74224a5ad0" />
+<img width="989" height="590" alt="Time to resolution for unsolved cases" src="images/unbias_time_to_resolution.png" />
 </p>
 
-**Resolution Type Model:** A Multinomial Logistic Classification, this model estimates the probability of each recovery resolution pathway for unsolved accounts. Only resolved accounts are used during training because the final recovery outcome is observable.
+**Resolution Type Model:** A Multinomial Logistic Classification, this model estimates the probability of each recovery resolution pathway for unsolved accounts. Only resolved accounts with default status 100 are used during training, because the final recovery outcome is observable and this is the group the model predicts. Unsolved collection cases (202, 204, 205) already know their type, so their probability is 100% for that type. No class weighting is used, so the predicted probabilities follow the observed type frequencies.
 
 <p align="center">
-<img width="989" height="590" alt="การพัฒนาแบบจำลอง IFRS 9 LGD Model แบบ Workout period ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/31fdaf67-1e83-4d06-8b59-49dec929a8ae" />
+<img width="989" height="590" alt="Predicted resolution types for unsolved cases" src="images/unbias_resolution_type.png" />
 </p>
 
 **Cashflow Receive Model:** A Logistic Hazard Model for Recovery Occurrence, this model estimates the probability that a recovery cashflow will occur at each month since default. The framework treats recovery timing as a monthly event process and applies a binary logistic classification model. 
 
 <p align="center">
-<img width="989" height="592" alt="การพัฒนาแบบจำลอง IFRS 9 LGD Model แบบ Workout period ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/0a66fefe-a52f-4326-bfb1-ba4ab6a8d017" />
+<img width="989" height="592" alt="Predicted cashflow receive probability" src="images/unbias_cf_receive.png" />
 </p>
 
 **Cashflow Amount Model:** A Recovery Severity Regression Model, this model estimates the expected recovery amount conditional on a recovery event occurring. The framework uses regression modeling separately by resolution type to capture different recovery severity patterns.
 
 <p align="center">
-<img width="989" height="590" alt="การพัฒนาแบบจำลอง IFRS 9 LGD Model แบบ Workout period ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/d484e99b-5760-4120-83ca-5f2dcd7971ad" />
+<img width="989" height="590" alt="Predicted cashflow amount rate" src="images/unbias_cf_amount.png" />
 </p>
 
 #### 1.3 Unbias Result
@@ -172,150 +185,144 @@ The final unsolved workout LGD estimate combines all model components together:
 3. Cashflow Receipt Model estimates monthly recovery timing
 4. Cashflow Amount Model estimates recovery severity
 
-The final portfolio workout LGD is a combination of resolved and unsolved cases. The result can be segmented into default status and resolved status as shown below:
+The final portfolio workout LGD is a combination of resolved and unsolved cases. For unsolved cases, months already observed use the actual cashflow (including months with zero recovery) and the model estimate is used only after the censor date. The result can be segmented into default status and resolved status as shown below:
 
 ```
 ======================================================================
 Unbias LGD Model
 ======================================================================
-Total default accounts        : 24,808
-    Resolved cases            : 23,481
-    Unsolved cases            : 1,327
+Total default accounts        : 24,617
+    Resolved cases            : 19,997
+    Unsolved cases            : 4,620
 ======================================================================
-Resolved portfolio LGD        : 57.84%
-    Resolution type 0         : 0.45%
-    Resolution type 202       : 55.68%
-    Resolution type 204       : 62.41%
-    Resolution type 205       : 90.48%
+Resolved portfolio LGD        : 61.19%
+    Resolution type 0         : 2.24%
+    Resolution type 202       : 59.22%
+    Resolution type 204       : 67.21%
+    Resolution type 205       : 90.82%
 ======================================================================
-Unsolved portfolio LGD        : 40.52%
-    Resolution type 0         : 40.44%
-    Resolution type 202       : 29.96%
-    Resolution type 204       : 39.21%
-    Resolution type 205       : 45.75%
+Unsolved portfolio LGD        : 57.45%
+    Resolution type 0         : 35.42%
+    Resolution type 202       : 53.21%
+    Resolution type 204       : 61.45%
+    Resolution type 205       : 76.58%
 ======================================================================
-Unbias portfolio LGD          : 57.03%
-    Default status 100        Resolution type 0          : 18.51%
-    Default status 100        Resolution type 202        : 45.57%
-    Default status 100        Resolution type 204        : 61.27%
-    Default status 100        Resolution type 205        : 44.29%
-    Default status 202        Resolution type 202        : 57.84%
-    Default status 204        Resolution type 204        : 75.08%
-    Default status 205        Resolution type 205        : 98.52%
+Unbias portfolio LGD          : 60.47%
+    Default status 100        Resolution type 0          : 2.42%
+    Default status 100        Resolution type 202        : 48.16%
+    Default status 100        Resolution type 204        : 65.77%
+    Default status 100        Resolution type 205        : 38.35%
+    Default status 202        Resolution type 202        : 60.36%
+    Default status 204        Resolution type 204        : 75.17%
+    Default status 205        Resolution type 205        : 98.49%
 ```
+
+> Note: Default status 100 with resolution type 205 (77 accounts, 0.3% of EAD) has LGD close to either 0% or 100%. Defaults in 2014–2015 have almost no recovery, while defaults from 2016 mostly receive one large round amount, often above EAD, which looks like an insurance claim. The data is used as is.
 
 ### 2. Forward-looking LGD
 <p align="center">
 <img width="1536" height="1024" alt="การพัฒนาแบบจำลอง IFRS 9 LGD Model แบบ Workout period ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/9875a6af-5090-4766-beb2-e067c3ed9d23" />
 </p>
 
-The forward-looking considers additional relationship of macroeconomic variables (MEV) with the based models. The process is leveraged several statistical analysis to perform the features selection that having strong relationship in the model.
+The forward-looking model adds macroeconomic variables (MEV) to the base models. The MEV(s) are selected in four steps: a relationship test for each sub-model, a composite score ranking, a multicollinearity screen and an out-of-time validation.
 
-#### 2.1 Spearman Rank Correlation Analysis
-The Spearman Rank Correlation Analysis is used to evaluate whether MEV(s) exhibit a monotonic relationship with key LGD behavioral drivers such as time to resolution and recovery cashflow severity. Unlike linear correlation methods, Spearman correlation operates on ranked observations, making it more robust to outliers, skewed distributions, and non-linear relationships commonly observed in default recovery data.
+#### 2.1 MEV Relationship Tests
+**Cluster-robust tests:** Each MEV(s) is standardized and added one at a time to the base features of the same model form as each sub-model. Because MEV(s) only vary by month, the standard errors are cluster-robust by month; row-level standard errors would give p-values that are far too small.
+- **Time to resolution:** Weibull AFT with censoring (resolved and unsolved accounts), MEV(s) at the default date.
+- **Resolution type:** multinomial logit on resolved accounts with default status 100. The MEV(s) coefficients of all types are tested together with a Wald test.
+- **Cashflow occurrence:** logit on the monthly panel of resolved accounts, MEV(s) at the cashflow month.
+- **Cashflow amount:** OLS on $\log(\text{amount} / \text{EAD})$ for positive cashflows, MEV(s) at the cashflow month.
 
-For the time-to-resolution analysis, the methodology evaluates whether worsening or improving macroeconomic conditions are associated with longer or shorter recovery processes. For recovery amount analysis, only positive recovery cashflows are considered, and the recovery rate is transformed into logarithmic scale relative to Exposure at Default (EAD) to stabilize variance and reduce extreme-value distortion.
+The AFT and logit models use an own Newton-Raphson fit (checked against lifelines and statsmodels), so all 840 MEV(s) are tested in about 5 minutes.
 
-The resulting coefficients provide directional sensitivity between each MEV(s) and recovery dynamics, while statistical significance is assessed using p-values derived from t-statistics. This analysis serves as an initial screening framework to identify economically meaningful forward-looking variables suitable for incorporation into IFRS 9 LGD Modeling.
-
-#### 2.2 Point-Biserial Correlation Analysis
-The Point-Biserial Correlation Analysis is designed to measure the relationship between continuous MEV(s) and binary recovery events, specifically whether a recovery cashflow occurs during a given observation period. Within the LGD framework, this analysis helps assess whether certain economic environments influence the likelihood of observing recovery activity after default. The target variable is transformed into a binary indicator where periods with non-zero cashflow are classified as recovery events and periods without recovery are classified as non-events.
-
-Since the point-biserial correlation is mathematically equivalent to Pearson correlation with a binary target, the methodology quantifies both the direction and magnitude of association between macroeconomic conditions and recovery occurrence probability. This analysis is particularly useful for validating forward-looking drivers used in hazard-based recovery models and supports the identification of MEV that influence recovery timing behavior under different economic cycles.
-
-#### 2.3 Kruskal–Wallis Analysis
-The Kruskal–Wallis Analysis is applied to evaluate whether MEV(s) differ significantly across resolution outcomes or recovery segments. As a non-parametric alternative to one-way ANOVA, the methodology does not assume normality and is therefore well suited for distressed credit data, which typically contains heavy skewness, heterogeneity, and non-linear distributions.
-
-The analysis ranks MEV(s) observations across all groups and compares whether the median distributions differ between resolution types such as normal (0), repossessed (202), or written-off (205) accounts. The resulting H-statistic is adjusted for ties and transformed into an effect-size measure to quantify explanatory strength. Statistical significance is evaluated using the chi-square distribution. Within the IFRS 9 LGD framework, this analysis provides evidence that macroeconomic conditions materially influence resolution pathways, supporting the use of forward-looking segmentation and differentiated recovery assumptions across workout strategies.
-
-#### 2.4 Forward-looking Result
-
-The t-statistics are transformed into the composit score to find the significant relationship for the forward-looking model. For this repository, the `BROMO_MA9M` and `GDP_MA12M_LAG12M` are selected.
+#### 2.2 Composite Score
+**Ranking:** The test statistics with p-value below 0.05 are combined into one composite score per MEV(s), and the MEV(s) are ranked by this score.
 
 ```
 ========================================
 MEV(s) Significant Score
 ========================================
-BROMO_MA9M          : 92.15
-BROMO_MA6M          : 91.76
-BROMO_MA12M         : 91.37
-BROMO_MA6M_LAG3M    : 91.11
-BROMO_MA9M_LAG3M    : 90.93
-BROMO_MA3M          : 90.78
-BROMO_MA6M_LAG6M    : 90.66
-BROMO_MA12M_LAG3M   : 90.60
-BROMO_MA3M_LAG6M    : 90.58
-BROMO               : 90.56
-BROMO_LAG6M         : 90.52
-BROMO_MA9M_LAG6M    : 89.95
-BROMO_MA12M_LAG6M   : 89.91
-BROMO_MA3M_LAG3M    : 89.80
-BROMO_LN            : 89.78
-BROMO_LN_LAG6M      : 89.78
-BROMO_MA12M_LAG12M  : 89.78
-BROMO_MA9M_LAG12M   : 89.70
-BROMO_MA12M_LAG9M   : 89.62
-BROMO_LAG3M         : 89.54
-BROMO_MA6M_LAG9M    : 89.52
-BROMO_MA9M_LAG9M    : 89.50
-GDP_MA12M_LAG12M    : 89.48
-BROMO_MA6M_LAG12M   : 88.95
-MLR_MA12M           : 88.66
-BROMO_LN_LAG3M      : 88.64
-MLR_MA9M            : 88.50
-MLR_MA6M            : 88.05
-MLR_MA3M            : 87.85
-BROMO_MA3M_LAG12M   : 87.81
+GDP_MA12M_LAG12M    : 92.30
+BROMO_LAG9M         : 92.17
+BROMO_MA9M_LAG6M    : 92.05
+BROMO_MA6M_LAG6M    : 91.85
+BROMO_MA12M_LAG6M   : 91.80
+BROMO_MA9M_LAG9M    : 91.68
+GDP_MA12M_LAG9M     : 91.68
+BROMO_MA12M_LAG9M   : 91.64
+BROMO_MA3M_LAG9M    : 91.35
+GDP_MA12M_LAG6M     : 91.23
 ```
 
-The model results are compared with/without MEV(s) effects from the based model.
+#### 2.3 Multicollinearity Screen
+**VIF screen:** Going down the ranking, an MEV(s) is kept only if every MEV(s) in the kept set has VIF ≤ 5 over the modeling period (2014-01 to 2019-11).
+
+#### 2.4 Out-of-time Validation
+**Out-of-time test:** The models are trained on defaults up to 2017-12 and tested on defaults in 2018–2019. For each sub-model, the base model and the base model plus one MEV(s) are compared: log-likelihood and concordance (time to resolution), log-loss (resolution type and cashflow occurrence) and RMSE (cashflow amount).
+
+<div align="center">
+
+| MEV(s) | C-index gain | Type log-loss gain | Cashflow log-loss gain | Amount RMSE gain | Parts improved |
+|:---:|:---:|:---:|:---:|:---:|:---:|
+| `PII_MA12M_LAG6M` | 0.1700 | 0.0620 | 0.0020 | 0.1610 | 4 |
+| `MLR_C_LAG12M` | 0.0120 | 0.0270 | 0.0030 | 0.0340 | 4 |
+| `GDP_MA12M_LAG12M` | 0.1660 | 0.0550 | -0.0010 | 0.1550 | 3 |
+
+</div>
+
+#### 2.5 Forward-looking Result
+**Selected MEV(s):** `PII_MA12M_LAG6M` and `MLR_C_LAG12M`.
+- `PII_MA12M_LAG6M` is selected instead of the top-ranked `GDP_MA12M_LAG12M`. The two are highly correlated (0.91), so only one can be used. Out of time, PII improves all 4 sub-models and is better than GDP in each of them, while GDP makes cashflow occurrence worse than the base model.
+- `MLR_C_LAG12M` has low correlation with PII (-0.64) and improves all 4 sub-models out of time, with the best cashflow occurrence log-loss.
+
+The model results are compared without (left) and with (right) MEV(s) effects.
 
 <p align="center">
-<img width="1920" height="640" alt="การพัฒนาแบบจำลอง IFRS 9 LGD Model แบบ Workout period ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/691cadb0-90b3-4ec3-b271-cec76381a232" />
+<img width="1978" height="590" alt="Time to resolution: unbias vs forward-looking" src="images/compare_time_to_resolution.png" />
 </p>
 
 <p align="center">
- <img width="1920" height="640" alt="การพัฒนาแบบจำลอง IFRS 9 LGD Model แบบ Workout period ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/29df2d12-365a-407f-90f7-96479b5b35fe" />
+<img width="1978" height="590" alt="Resolution type: unbias vs forward-looking" src="images/compare_resolution_type.png" />
 </p>
 
 <p align="center">
-<img width="1920" height="640" alt="การพัฒนาแบบจำลอง IFRS 9 LGD Model แบบ Workout period ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/2f44367e-c89c-42ba-8aa5-c606469f9533" />
+<img width="1978" height="592" alt="Cashflow receive: unbias vs forward-looking" src="images/compare_cf_receive.png" />
 </p>
 
 <p align="center">
-<img width="1920" height="640" alt="การพัฒนาแบบจำลอง IFRS 9 LGD Model แบบ Workout period ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/3c0a1a71-275c-4572-a467-fbb51f5b2cda" />
+<img width="1978" height="590" alt="Cashflow amount: unbias vs forward-looking" src="images/compare_cf_amount.png" />
 </p>
 
-The LGD computation processes are the same as unbias model but incorporated the MEV(s) effects and changed the output from the model.
+The LGD computation processes are the same as unbias model but incorporated the MEV(s) effects and changed the output from the model. MEV(s) after the last available month are held at their last value.
 
 ```
 ======================================================================
 FWL LGD Model
 ======================================================================
-Total default accounts        : 24,808
-    Resolved cases            : 23,481
-    Unsolved cases            : 1,327
+Total default accounts        : 24,617
+    Resolved cases            : 19,997
+    Unsolved cases            : 4,620
 ======================================================================
-Resolved portfolio LGD        : 57.84%
-    Resolution type 0         : 0.45%
-    Resolution type 202       : 55.68%
-    Resolution type 204       : 62.41%
-    Resolution type 205       : 90.48%
+Resolved portfolio LGD        : 61.19%
+    Resolution type 0         : 2.24%
+    Resolution type 202       : 59.22%
+    Resolution type 204       : 67.21%
+    Resolution type 205       : 90.82%
 ======================================================================
-Unsolved portfolio LGD        : 65.13%
-    Resolution type 0         : 66.34%
-    Resolution type 202       : 28.91%
-    Resolution type 204       : 70.20%
-    Resolution type 205       : 66.79%
+Unsolved portfolio LGD        : 58.61%
+    Resolution type 0         : 46.93%
+    Resolution type 202       : 53.50%
+    Resolution type 204       : 63.47%
+    Resolution type 205       : 78.16%
 ======================================================================
-Unbias portfolio LGD          : 58.18%
-    Default status 100        Resolution type 0          : 12.90%
-    Default status 100        Resolution type 202        : 45.18%
-    Default status 100        Resolution type 204        : 62.77%
-    Default status 100        Resolution type 205        : 60.13%
-    Default status 202        Resolution type 202        : 57.84%
-    Default status 204        Resolution type 204        : 75.08%
-    Default status 205        Resolution type 205        : 98.52%
+FWL portfolio LGD             : 60.70%
+    Default status 100        Resolution type 0          : 2.83%
+    Default status 100        Resolution type 202        : 48.21%
+    Default status 100        Resolution type 204        : 66.24%
+    Default status 100        Resolution type 205        : 38.38%
+    Default status 202        Resolution type 202        : 60.41%
+    Default status 204        Resolution type 204        : 75.25%
+    Default status 205        Resolution type 205        : 98.54%
 ```
 
 ### 3. Residual LGD
@@ -326,18 +333,18 @@ For customers classified under Stage 3, partial recovery after default is expect
 
 Therefore, incorporating observed post default recovery patterns to estimate the residual LGD. The residual LGD is computed as follows:
 
-$$
+```math
 \text{Residual LGD} = 1 - \frac{\text{Expected Recovery}}{\text{Remaining EAD}}
-$$
+```
 
 where;
 - $\text{Remaining EAD}_t = 1 - \text{Recovery}_t$
 - $\text{Expected Recovery}_t = \text{Full Recovery} - \text{Recovery}_t$
 
-The result of residual LGD(s) by post default pathway are shown below: 
+The cashflows are the actual cashflows of resolved accounts and the FWL estimated cashflows of unsolved accounts, weighted by the resolution type probabilities. Cumulative recovery of each account is capped at its EAD, so the residual LGD at month 0 equals the FWL LGD by default status and resolution type. The result of residual LGD(s) by post default pathway are shown below: 
 
 <p align="center">
-<img width="989" height="590" alt="การพัฒนาแบบจำลอง IFRS 9 LGD Model แบบ Workout period ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/0032dd5d-b95d-414a-bc57-e6eaf10f4a77" />
+<img width="989" height="590" alt="Residual LGD by default status and resolution type" src="images/residual_lgd.png" />
 </p>
 
 ## License
