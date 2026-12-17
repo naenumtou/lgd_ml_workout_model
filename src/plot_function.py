@@ -271,7 +271,7 @@ def plot_residual_lgd(
 
     df_plot = df.copy()
     df_plot["segment"] = (
-    "Default status " + df_plot["acc_status"].astype(str) +
+    "Default status " + df_plot["account_status"].astype(str) +
     " Resolution type " + df_plot["res_type_final"].astype(str)
     )
 
